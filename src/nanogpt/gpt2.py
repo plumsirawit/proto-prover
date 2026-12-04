@@ -185,27 +185,33 @@ class DataLoaderLite:
         M = len(self.proofs)
         self.proofs.insert(len(self.proofs.columns), 'encoded_proof', [tuple()]*M)
         for i in range(M):
-            encoded_proof = tuple(list(self.proofs.at[i, 'formal_proof'].encode("utf-8")) + [0])
+            encoded_proof = tuple(self.proofs.at[i, 'formal_proof'].encode("utf-8"))
             buf_id = self.proofs.at[i, 'problem_id']
             stmt = self.problems.loc[buf_id]['encoded_statement']
-            self.proofs.at[i, 'encoded_proof'] = stmt[:-9] + encoded_proof
+            self.proofs.at[i, 'encoded_proof'] = stmt[:-9] + (0,) + encoded_proof
         print(f"loaded {M} proofs")
         self.current_row = 0
-        self.current_position = 0
 
     def next_batch(self):
         B, T = self.B, self.T
-        proof = self.proofs.at[self.current_row, 'encoded_proof']
-        if self.current_position > len(proof):
-            self.current_position = 0
-            self.current_row += 1
+        xs = []
+        ys = []
+        while len(xs) < B and self.current_row < len(self.proofs):
             proof = self.proofs.at[self.current_row, 'encoded_proof']
-        buf = proof[self.current_position : self.current_position+B*T+1]
-        buf = buf + (0,) * (B*T+1 - len(buf))
-        buf = torch.tensor(buf)
-        x = buf[:-1].view(B, T)
-        y = buf[1:].view(B, T)
-        self.current_position += B * T
+            delim = proof.index(0)
+            problem_stmt = proof[:delim]
+            proof_stmt = proof[delim+1:]
+            if len(problem_stmt) > T or len(proof_stmt) > T:
+                print('[DBG]', len(problem_stmt), len(proof_stmt))
+                self.current_row += 1
+                continue
+            assert len(problem_stmt) <= T
+            assert len(proof_stmt) <= T
+            xs.append(torch.tensor(problem_stmt + (0,) * (T - len(problem_stmt)), dtype=torch.long))
+            ys.append(torch.tensor(proof_stmt + (0,) * (T - len(proof_stmt)), dtype=torch.long))
+            self.current_row += 1
+        x = torch.stack(xs)
+        y = torch.stack(ys)
         return x, y
 
 num_return_sequences = 5
@@ -213,7 +219,7 @@ max_length = 30
 
 device = 'xpu'
 # model = GPT.from_pretrained('gpt2')
-model = GPT(GPTConfig(vocab_size=256))
+model = GPT(GPTConfig(vocab_size=256, block_size=4096))
 model.to(device)
 model = torch.compile(model)
 
@@ -221,9 +227,15 @@ torch.manual_seed(1337)
 if torch.xpu.is_available():
     torch.xpu.manual_seed(1337)
 
+total_batch_size = 2 ** 19
+B = 1
+T = 4096
+assert total_batch_size % (B * T) == 0
+grad_accum_steps = total_batch_size // (B * T)
+dl = DataLoaderLite(B=B, T=T)
+
 torch.set_float32_matmul_precision('high')
 
-dl = DataLoaderLite(8, 1024)
 
 max_lr = 6e-4
 min_lr = max_lr * 0.1
@@ -240,14 +252,15 @@ def get_lr(it):
     return min_lr + coeff * (max_lr - min_lr)
 
 optimizer = model.configure_optimizers(weight_decay=0.1, learning_rate=6e-4, device=device)
-for i in range(50):
+for i in range(max_steps):
     t0 = time.time()
-    x, y = dl.next_batch()
-    x, y = x.to(device), y.to(device)
     optimizer.zero_grad()
-    with torch.autocast(device_type=device, dtype=torch.bfloat16):
-        logits, loss = model(x, y)
-    loss.backward()
+    for micro_step in range(grad_accum_steps):
+        x, y = dl.next_batch()
+        x, y = x.to(device), y.to(device)
+        with torch.autocast(device_type=device, dtype=torch.bfloat16):
+            logits, loss = model(x, y)
+        loss.backward()
     norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
     lr = get_lr(i)
     for param_group in optimizer.param_groups:
